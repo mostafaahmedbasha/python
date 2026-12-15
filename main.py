@@ -20,8 +20,16 @@ DB_PATH = "company.db"
 
 
 def main() -> int:
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    os.chdir(base_dir)  # keep company.db and avatars/ next to the program
+    if getattr(sys, "frozen", False):
+        data_root = os.path.join(
+            os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+            "M5Attendance",
+        )
+        os.makedirs(data_root, exist_ok=True)
+        os.chdir(data_root)
+    else:
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        os.chdir(base_dir)
 
     # Import the GUI lazily so a missing Tk gives a clear message instead of a traceback.
     try:
