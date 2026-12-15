@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#176b87">
+  <link rel="icon" href="./web/icon.svg" type="image/svg+xml">
+  <title>Attendance App Installer</title>
+  <style>
+    :root { color-scheme: light; font-family: Segoe UI, system-ui, sans-serif; color: #132238; background: #f3f6f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 28px 16px; }
+    main { width: min(100%, 720px); }
+    header { text-align: center; margin-bottom: 26px; }
+    .logo { margin: auto; width: 66px; height: 66px; border-radius: 20px; background: #176b87; color: white; display: grid; place-items: center; font-size: 32px; font-weight: 900; }
+    h1 { margin: 14px 0 6px; font-size: clamp(26px, 5vw, 36px); }
+    header p { color: #718096; margin: 0; }
+    section { background: white; border: 1px solid #e6edf1; border-radius: 18px; padding: 22px; margin: 14px 0; }
+    h2 { font-size: 19px; margin: 0 0 8px; }
+    p { color: #596a7d; line-height: 1.55; }
+    a, button { display: inline-block; border: 0; border-radius: 10px; padding: 12px 16px; background: #176b87; color: white; text-decoration: none; font-weight: 700; cursor: pointer; }
+    a.secondary, button.secondary { background: #e8f3f7; color: #124f63; }
+    .muted { color: #8391a1; font-size: 13px; }
+    .status { margin-top: 10px; }
+    code { background: #f1f5f8; padding: 2px 6px; border-radius: 5px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="logo">A</div>
+      <h1>Attendance</h1>
+      <p>Install the attendance app on your computer or phone.</p>
+    </header>
+    <section>
+      <h2>Windows desktop</h2>
+      <p>Download and run the Windows application. Windows may show a security prompt for an unsigned app.</p>
+      <a id="windows-link" href="./AttendanceDesktop.exe" download>Download for Windows</a>
+      <p id="windows-status" class="muted status"></p>
+    </section>
+    <section>
+      <h2>Android and iPhone</h2>
+      <p>Open the web app, then use your browser's <b>Install app</b> or <b>Add to Home Screen</b> option.</p>
+      <a class="secondary" href="./web/">Open mobile app</a>
+      <p id="apk-status" class="muted status"></p>
+    </section>
+    <section>
+      <h2>Before sharing</h2>
+      <p>The web app must be hosted on an HTTPS website to install as a PWA. Enter your deployed API's HTTPS address in the sign-in screen.</p>
+      <p class="muted">The native Android APK build requires an Expo account. See <code>mobile-attendance\build_android.ps1</code>.</p>
+    </section>
+  </main>
+  <script>
+    fetch('./AttendanceDesktop.exe', { method: 'HEAD' }).then((response) => {
+      if (!response.ok) {
+        document.getElementById('windows-link').removeAttribute('href');
+        document.getElementById('windows-link').setAttribute('aria-disabled', 'true');
+        document.getElementById('windows-link').style.opacity = '.5';
+        document.getElementById('windows-status').textContent = 'Windows build is not present yet.';
+      }
+    }).catch(() => {
+      document.getElementById('windows-status').textContent = 'Build or copy the Windows executable into this folder.';
+    });
+    document.getElementById('apk-status').textContent =
+      'Install the PWA from the browser. A native APK requires an Expo account and the build script.';
+  </script>
+</body>
+</html>
