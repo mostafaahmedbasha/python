@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import os
 from typing import Any, Dict, List, Optional
 
 
@@ -56,6 +57,39 @@ SCHEMA_STATEMENTS = (
         FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS audit_log (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        actor_id     INTEGER,
+        action       TEXT NOT NULL,
+        entity_type  TEXT NOT NULL,
+        entity_id    INTEGER,
+        details      TEXT,
+        created_at   TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS leave_balances (
+        employee_id INTEGER NOT NULL,
+        year        INTEGER NOT NULL,
+        annual_days INTEGER NOT NULL DEFAULT 21,
+        used_days   INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (employee_id, year),
+        FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS shifts (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id   INTEGER NOT NULL,
+        name          TEXT NOT NULL,
+        start_time    TEXT NOT NULL,
+        end_time      TEXT NOT NULL,
+        expected_hours REAL NOT NULL DEFAULT 8.0,
+        is_active     INTEGER NOT NULL DEFAULT 1,
+        FOREIGN KEY (employee_id) REFERENCES employees(id) ON DELETE CASCADE
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(date)",
     "CREATE INDEX IF NOT EXISTS idx_attendance_emp_date ON attendance(employee_id, date)",
     "CREATE INDEX IF NOT EXISTS idx_users_employee ON users(employee_id)",
@@ -73,9 +107,11 @@ MIGRATIONS = (
     ("attendance", "notes", "TEXT"),
     ("users", "biometric_enabled", "INTEGER NOT NULL DEFAULT 1"),
     ("users", "is_active", "INTEGER NOT NULL DEFAULT 1"),
+    ("users", "failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("users", "locked_until", "TEXT"),
 )
 
-_KNOWN_TABLES = frozenset({"employees", "attendance", "users"})
+_KNOWN_TABLES = frozenset({"employees", "attendance", "users", "audit_log", "leave_balances", "shifts"})
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DECL_RE = re.compile(r"^[A-Za-z0-9_ '.()\-]+$")
 
@@ -105,7 +141,7 @@ class Database:
 
     def __init__(self, path: str = "company.db") -> None:
         self.path = path
-        self.conn: Optional[sqlite3.Connection] = sqlite3.connect(path)
+        self.conn: Optional[sqlite3.Connection] = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
 
@@ -116,6 +152,19 @@ class Database:
         if self.conn is not None:
             self.conn.close()
             self.conn = None
+
+    def backup(self, destination: str) -> str:
+        if not destination.lower().endswith(".db"):
+            raise ValueError("Backup file must have a .db extension.")
+        destination = os.path.abspath(destination)
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        target = sqlite3.connect(destination)
+        try:
+            with target:
+                self.conn.backup(target)
+        finally:
+            target.close()
+        return destination
 
     def create_tables(self) -> None:
         with self.conn:
@@ -247,7 +296,7 @@ class Database:
     def get_user_by_username(self, username: str) -> Optional[sqlite3.Row]:
         return self.conn.execute(
             "SELECT u.id, u.employee_id, u.username, u.password_hash, u.role, "
-            "       u.biometric_enabled, u.is_active, "
+            "       u.biometric_enabled, u.is_active, u.failed_attempts, u.locked_until, "
             "       e.is_active AS employee_active, e.name AS employee_name "
             "FROM users u LEFT JOIN employees e ON e.id = u.employee_id "
             "WHERE u.username = ?",
@@ -256,14 +305,16 @@ class Database:
 
     def get_user(self, user_id: int) -> Optional[sqlite3.Row]:
         return self.conn.execute(
-            "SELECT id, employee_id, username, password_hash, role, biometric_enabled, is_active "
+            "SELECT id, employee_id, username, password_hash, role, biometric_enabled, is_active, "
+            "       failed_attempts, locked_until "
             "FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
 
     def get_user_by_employee(self, employee_id: int) -> Optional[sqlite3.Row]:
         return self.conn.execute(
-            "SELECT id, employee_id, username, password_hash, role, biometric_enabled, is_active "
+            "SELECT id, employee_id, username, password_hash, role, biometric_enabled, is_active, "
+            "       failed_attempts, locked_until "
             "FROM users WHERE employee_id = ?",
             (employee_id,),
         ).fetchone()
@@ -278,6 +329,112 @@ class Database:
                 "UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id)
             )
         return cursor.rowcount
+
+    def set_user_active(self, user_id: int, is_active: bool) -> int:
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE users SET is_active = ?, failed_attempts = 0, locked_until = NULL WHERE id = ?",
+                (1 if is_active else 0, user_id),
+            )
+        return cursor.rowcount
+
+    def set_employee_active(self, employee_id: int, is_active: bool) -> int:
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE employees SET is_active = ? WHERE id = ?",
+                (1 if is_active else 0, employee_id),
+            )
+        return cursor.rowcount
+
+    def update_username(self, user_id: int, username: str) -> int:
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE users SET username = ? WHERE id = ?", (username, user_id)
+            )
+        return cursor.rowcount
+
+    def record_failed_login(self, user_id: int, attempts: int, locked_until: Optional[str]) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET failed_attempts = ?, locked_until = ? WHERE id = ?",
+                (attempts, locked_until, user_id),
+            )
+
+    def reset_failed_logins(self, user_id: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = ?",
+                (user_id,),
+            )
+
+    def add_audit(self, actor_id: Optional[int], action: str, entity_type: str,
+                  entity_id: Optional[int], details: str, created_at: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO audit_log (actor_id, action, entity_type, entity_id, details, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (actor_id, action, entity_type, entity_id, details, created_at),
+            )
+
+    def list_audit(self, limit: int = 500) -> List[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, actor_id, action, entity_type, entity_id, details, created_at "
+            "FROM audit_log ORDER BY id DESC LIMIT ?",
+            (max(1, min(limit, 5000)),),
+        ).fetchall()
+
+    def get_leave_balance(self, employee_id: int, year: int) -> sqlite3.Row:
+        row = self.conn.execute(
+            "SELECT annual_days, used_days FROM leave_balances WHERE employee_id = ? AND year = ?",
+            (employee_id, year),
+        ).fetchone()
+        if row is None:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO leave_balances (employee_id, year, annual_days, used_days) "
+                    "VALUES (?, ?, 21, 0)",
+                    (employee_id, year),
+                )
+            return self.conn.execute(
+                "SELECT annual_days, used_days FROM leave_balances WHERE employee_id = ? AND year = ?",
+                (employee_id, year),
+            ).fetchone()
+        return row
+
+    def set_leave_balance(self, employee_id: int, year: int, annual_days: int, used_days: int) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO leave_balances (employee_id, year, annual_days, used_days) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(employee_id, year) DO UPDATE SET "
+                "annual_days = excluded.annual_days, used_days = excluded.used_days",
+                (employee_id, year, annual_days, used_days),
+            )
+
+    def count_leave_days(self, employee_id: int, year: int) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM attendance "
+            "WHERE employee_id = ? AND status = 'Leave' AND date LIKE ?",
+            (employee_id, f"{year:04d}-%"),
+        ).fetchone()
+        return int(row["n"])
+
+    def assign_shift(self, employee_id: int, name: str, start_time: str,
+                     end_time: str, expected_hours: float) -> int:
+        with self.conn:
+            cursor = self.conn.execute(
+                "INSERT INTO shifts (employee_id, name, start_time, end_time, expected_hours) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (employee_id, name, start_time, end_time, expected_hours),
+            )
+        return int(cursor.lastrowid)
+
+    def list_shifts(self, employee_id: int) -> List[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, employee_id, name, start_time, end_time, expected_hours, is_active "
+            "FROM shifts WHERE employee_id = ? AND is_active = 1 ORDER BY id",
+            (employee_id,),
+        ).fetchall()
 
     # ------------------------------------------------------------------
     # Attendance

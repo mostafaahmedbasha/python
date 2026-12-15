@@ -12,6 +12,7 @@ Optional extras: ``pillow`` (real photo avatars) and ``opencv-python`` (live cam
 from __future__ import annotations
 
 import calendar
+import math
 import os
 import sqlite3
 import tempfile
@@ -662,9 +663,42 @@ class AttendanceApp(tk.Tk):
         CameraPunchDialog(self)
 
     def verify_location(self) -> None:
-        """Demo placeholder (no real location check): unlocks the punch buttons."""
-        self.location_verified = True
-        self._apply_lock_state()
+        """Verify coordinates supplied by the workstation against the configured office location."""
+        office_lat, office_lon, allowed_m = 30.0444, 31.2357, 1000.0
+        dlg = Dialog(self, "Verify Office Location", 420, 280)
+        lat = tk.StringVar()
+        lon = tk.StringVar()
+        dlg.field(0, "Current latitude", ttk.Entry(dlg.body, textvariable=lat))
+        dlg.field(1, "Current longitude", ttk.Entry(dlg.body, textvariable=lon))
+        tk.Label(dlg.body, text="Office reference: 30.0444, 31.2357 (1000 m radius)",
+                 bg=CARD, fg=MUTED, wraplength=330).grid(row=2, column=0, columnspan=2, pady=8)
+
+        def submit() -> None:
+            try:
+                current_lat = float(lat.get())
+                current_lon = float(lon.get())
+            except ValueError:
+                messagebox.showwarning(self.t("invalid"), "Enter valid numeric coordinates.", parent=dlg)
+                return
+            radius_lat = math.radians(current_lat - office_lat)
+            radius_lon = math.radians(current_lon - office_lon)
+            a = (math.sin(radius_lat / 2) ** 2 +
+                 math.cos(math.radians(office_lat)) * math.cos(math.radians(current_lat)) *
+                 math.sin(radius_lon / 2) ** 2)
+            distance_m = 6371000 * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
+            if distance_m > allowed_m:
+                messagebox.showwarning(self.t("invalid"),
+                                       f"You are outside the office area ({distance_m:.0f} m away).",
+                                       parent=dlg)
+                return
+            self.location_verified = True
+            self._apply_lock_state()
+            dlg.destroy()
+
+        style_button(dlg.body, self.t("cancel"), dlg.destroy, "ghost").grid(
+            row=3, column=0, pady=(12, 0), sticky="e")
+        style_button(dlg.body, "Verify", submit).grid(
+            row=3, column=1, pady=(12, 0), sticky="e")
 
     def reset_location(self) -> None:
         """Called after every punch and on logout: the next punch needs a new verification."""
@@ -1040,6 +1074,14 @@ class AttendanceApp(tk.Tk):
                              f"{self.role_label(user.role)}", bg=CARD, fg=MUTED, font=font(10)).pack(pady=2)
         tk.Label(inner, text=f"{self.t('company_label')}: {self.company}", bg=CARD, fg=MUTED,
                  font=font(10)).pack()
+        ok, summary = self.guard(self.att_svc.today_summary, emp.id)
+        if ok:
+            tk.Label(inner, text=f"Overtime: {summary['overtime_hhmm']}   •   Late: {summary['late_minutes']} min",
+                     bg=CARD, fg=MUTED, font=font(10)).pack(pady=2)
+        ok, balance = self.guard(self.att_svc.leave_balance, emp.id)
+        if ok:
+            tk.Label(inner, text=f"Leave: {balance['remaining']} / {balance['annual']} days remaining",
+                     bg=CARD, fg=MUTED, font=font(10)).pack(pady=2)
 
         cards = tk.Frame(self.content, bg=BG)
         cards.pack(fill="x", pady=16)
@@ -1053,6 +1095,17 @@ class AttendanceApp(tk.Tk):
             btn = style_button(box, text, handler, kind)
             btn.config(pady=16, font=font(11, "bold"))
             btn.pack(fill="x", padx=14, pady=14)
+        if self.session.is_admin:
+            admin_cards = tk.Frame(self.content, bg=BG)
+            admin_cards.pack(fill="x", pady=(0, 16))
+            for text, handler in (("Backup Database", self.backup_database),
+                                  ("View Audit Log", self.view_audit_log),
+                                  ("Export PDF Report", self.export_pdf)):
+                box = self.card(admin_cards)
+                box.pack(side="left", fill="x", expand=True, padx=6)
+                btn = style_button(box, text, handler, "light")
+                btn.config(pady=14, font=font(10, "bold"))
+                btn.pack(fill="x", padx=14, pady=14)
 
     def upload_my_photo(self) -> None:
         path = filedialog.askopenfilename(parent=self, filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp")])
@@ -1085,6 +1138,52 @@ class AttendanceApp(tk.Tk):
         btns.grid(row=3, column=0, columnspan=2, pady=(18, 0), sticky="e")
         style_button(btns, self.t("cancel"), dlg.destroy, "ghost").pack(side="left", padx=6)
         style_button(btns, self.t("save"), submit).pack(side="left")
+
+    def backup_database(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self, defaultextension=".db",
+            filetypes=[("SQLite database", "*.db")],
+            initialfile=f"company_backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db",
+        )
+        if not path:
+            return
+        ok, saved = self.guard(self.att_svc.backup_database, path,
+                               acting_employee_id=self.session.employee.id)
+        if ok:
+            messagebox.showinfo(self.t("success"), f"Backup saved to:\n{saved}", parent=self)
+
+    def view_audit_log(self) -> None:
+        ok, rows = self.guard(self.att_svc.list_audit, 500,
+                              acting_employee_id=self.session.employee.id)
+        if not ok:
+            return
+        dlg = Dialog(self, "Audit Log", 780, 520)
+        tree = ttk.Treeview(dlg.body, columns=("time", "actor", "action", "entity", "details"),
+                            show="headings", height=18)
+        for col, label in (("time", "Time"), ("actor", "Actor"), ("action", "Action"),
+                           ("entity", "Entity"), ("details", "Details")):
+            tree.heading(col, text=label)
+        tree.column("time", width=150)
+        tree.column("actor", width=70)
+        tree.column("action", width=120)
+        tree.column("entity", width=140)
+        tree.column("details", width=260)
+        tree.pack(fill="both", expand=True)
+        for row in rows:
+            tree.insert("", "end", values=(row["created_at"], row["actor_id"] or "",
+                                           row["action"], f"{row['entity_type']} #{row['entity_id'] or ''}",
+                                           row["details"] or ""))
+
+    def export_pdf(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self, defaultextension=".pdf",
+            filetypes=[("PDF", "*.pdf")], initialfile="attendance_report.pdf",
+        )
+        if not path:
+            return
+        ok, count = self.guard(self.att_svc.export_attendance_pdf, path)
+        if ok:
+            messagebox.showinfo(self.t("success"), f"Exported {count} record(s) to:\n{path}", parent=self)
 
     # ======================================================================
     # Employees (admin)
@@ -1148,6 +1247,8 @@ class AttendanceApp(tk.Tk):
         actions = tk.Frame(right, bg=BG)
         actions.pack(fill="x", pady=(10, 0))
         style_button(actions, "✎ " + self.t("edit"), self.edit_employee, "ghost").pack(side="left")
+        style_button(actions, "🔑 Username", self.change_employee_username, "ghost").pack(side="left", padx=6)
+        style_button(actions, "◉ Activate / Deactivate", self.toggle_employee_active, "ghost").pack(side="left")
         style_button(actions, "🗑 " + self.t("delete_revoke"), self.delete_employee, "danger").pack(side="right")
         self.refresh_employees()
 
@@ -1173,7 +1274,8 @@ class AttendanceApp(tk.Tk):
         v = self.f_vars
         ok, emp = self.guard(self.emp_svc.add_employee, v["name"].get(), self.f_role.get(), v["contact"].get(),
                              v["username"].get(), v["password"].get(), v["department"].get(),
-                             v["hours"].get(), self.new_avatar_path)
+                             v["hours"].get(), self.new_avatar_path,
+                             acting_employee_id=self.session.employee.id)
         if ok:
             messagebox.showinfo(self.t("success"), self.t("employee_added"), parent=self)
             self.switch_tab("employees")
@@ -1192,6 +1294,44 @@ class AttendanceApp(tk.Tk):
         ok, emp = self.guard(self.emp_svc.get_employee, emp_id)
         if ok:
             EmployeeEditDialog(self, emp)
+
+    def change_employee_username(self) -> None:
+        emp_id = self._selected_employee_id()
+        if emp_id is None:
+            return
+        ok, emp = self.guard(self.emp_svc.get_employee, emp_id)
+        if not ok:
+            return
+        dlg = Dialog(self, "Change Username", 420, 220)
+        var = tk.StringVar(value=emp.username or "")
+        dlg.field(0, self.t("username"), ttk.Entry(dlg.body, textvariable=var))
+
+        def save() -> None:
+            ok, _ = self.guard(self.emp_svc.change_username, emp.id, var.get(),
+                               acting_employee_id=self.session.employee.id)
+            if ok:
+                dlg.destroy()
+                self.refresh_employees()
+
+        style_button(dlg.body, self.t("cancel"), dlg.destroy, "ghost").grid(
+            row=1, column=0, pady=(18, 0), sticky="e")
+        style_button(dlg.body, self.t("save"), save).grid(
+            row=1, column=1, pady=(18, 0), sticky="e")
+
+    def toggle_employee_active(self) -> None:
+        emp_id = self._selected_employee_id()
+        if emp_id is None:
+            return
+        ok, emp = self.guard(self.emp_svc.get_employee, emp_id)
+        if not ok:
+            return
+        action = "activate" if not emp.is_active else "deactivate"
+        if not messagebox.askyesno(self.t("confirm"), f"{action.title()} {emp.name}?", parent=self):
+            return
+        ok, _ = self.guard(self.emp_svc.set_employee_active, emp.id, not emp.is_active,
+                           acting_employee_id=self.session.employee.id)
+        if ok:
+            self.refresh_employees()
 
     def delete_employee(self) -> None:
         emp_id = self._selected_employee_id()
@@ -1295,7 +1435,8 @@ class AttendanceApp(tk.Tk):
         if rid is None:
             return
         if messagebox.askyesno(self.t("confirm"), self.t("confirm_del_rec"), parent=self):
-            ok, _ = self.guard(self.att_svc.delete_attendance, rid)
+            ok, _ = self.guard(self.att_svc.delete_attendance, rid,
+                                acting_employee_id=self.session.employee.id)
             if ok:
                 self.refresh_records()
 
@@ -1341,7 +1482,8 @@ class DayDialog(Dialog):
     def save(self) -> None:
         app = self.app
         ok, _ = app.guard(app.att_svc.save_day, app.cal_employee_id, self.st.date, self._status_value(),
-                          self.cin.get(), self.cout.get(), self.notes.get())
+                          self.cin.get(), self.cout.get(), self.notes.get(),
+                          acting_employee_id=app.session.employee.id)
         if ok:
             self.destroy()
             app.render_calendar()
@@ -1349,7 +1491,8 @@ class DayDialog(Dialog):
     def remove(self) -> None:
         app = self.app
         if messagebox.askyesno(app.t("confirm"), app.t("confirm_del_rec"), parent=self):
-            ok, _ = app.guard(app.att_svc.delete_attendance, self.st.record.id)
+            ok, _ = app.guard(app.att_svc.delete_attendance, self.st.record.id,
+                              acting_employee_id=app.session.employee.id)
             if ok:
                 self.destroy()
                 app.render_calendar()
@@ -1379,7 +1522,8 @@ class RecordEditDialog(Dialog):
         app = self.app
         status = next((s for s in STATUSES if app.status_label(s) == self.status.get()), "Present")
         ok, _ = app.guard(app.att_svc.update_attendance, self.record.id, status, self.cin.get(),
-                          self.cout.get(), self.notes.get())
+                          self.cout.get(), self.notes.get(),
+                          acting_employee_id=app.session.employee.id)
         if ok:
             self.destroy()
             app.refresh_records()
@@ -1420,7 +1564,8 @@ class EmployeeEditDialog(Dialog):
     def save(self) -> None:
         app = self.app
         ok, _ = app.guard(app.emp_svc.update_employee, self.emp.id, self.v["name"].get(), self.role.get(),
-                          self.v["contact"].get(), self.v["department"].get(), self.v["hours"].get())
+                          self.v["contact"].get(), self.v["department"].get(), self.v["hours"].get(),
+                          acting_employee_id=app.session.employee.id)
         if ok:
             self.destroy()
             messagebox.showinfo(app.t("success"), app.t("employee_updated"), parent=app)

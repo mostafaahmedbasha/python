@@ -6,7 +6,7 @@ Wires the three tiers together and launches the Tkinter UI:
 
     Database  (database.py)  ->  Services (service.py)  ->  AttendanceApp (gui.py)
 
-Run:  python main.py        (default admin: admin / 1234)
+Run:  python main.py        (default admin: admin / Admin@2026!)
 """
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def main() -> int:
         auth = AuthService(db)
         employees = EmployeeService(db, avatar_dir="avatars")
         attendance = AttendanceService(db)
-        auth.seed_default_admin("admin", "1234")
+        auth.seed_default_admin("admin", "Admin@2026!")
         app = AttendanceApp(auth, employees, attendance)
         app.mainloop()
     finally:

@@ -89,23 +89,23 @@ def main() -> int:
         section("1. Admin seeding & login")
         r.check("Default admin seeded on first run", auth.seed_default_admin() is True)
         r.check("Seeding is idempotent (second call creates nothing)", auth.seed_default_admin() is False)
-        admin = auth.login("admin", "1234", "admin")
+        admin = auth.login("admin", "Admin@2026!", "admin")
         r.check("Valid admin login returns admin session", admin.is_admin and admin.user.username == "admin")
         r.expect_error("Wrong password rejected", ValidationError, auth.login, "admin", "9999", "admin")
-        r.expect_error("Wrong role rejected", ValidationError, auth.login, "admin", "1234", "staff")
-        r.expect_error("Unknown username rejected", ValidationError, auth.login, "ghost", "1234", "admin")
-        r.expect_error("Invalid role value rejected", ValidationError, auth.login, "admin", "1234", "ceo")
+        r.expect_error("Wrong role rejected", ValidationError, auth.login, "admin", "Admin@2026!", "staff")
+        r.expect_error("Unknown username rejected", ValidationError, auth.login, "ghost", "Admin@2026!", "admin")
+        r.expect_error("Invalid role value rejected", ValidationError, auth.login, "admin", "Admin@2026!", "ceo")
 
         # ------------------------------------------------------------------
         section("2. Add employee, Check-In (yellow) -> Check-Out (green)")
         avatar_src = os.path.join(work_dir, "omar.png")
         with open(avatar_src, "wb") as fh:
             fh.write(b"\x89PNG\r\n\x1a\n")  # placeholder image bytes
-        omar = emps.add_employee("Omar Hassan", "engineer", "+20 100 123 4567", "omar", "omar123",
+        omar = emps.add_employee("Omar Hassan", "engineer", "+20 100 123 4567", "omar", "Omar@123!",
                                  department="Field Ops", expected_hours=8, avatar_source=avatar_src)
         r.check("Employee created with id", omar.id is not None)
         r.check("Avatar copied into managed folder", bool(omar.avatar_path) and os.path.isfile(omar.avatar_path))
-        omar_session = auth.login("omar", "omar123", "engineer")
+        omar_session = auth.login("omar", "Omar@123!", "engineer")
         r.check("New employee can log in", omar_session.employee.id == omar.id)
         r.check("Search finds employee by role", any(e.id == omar.id for e in emps.search_employees("engin")))
 
@@ -160,21 +160,21 @@ def main() -> int:
         r.expect_error("Invalid status", ValidationError,
                        att.mark_attendance, omar.id, "2026-12-03", "Holiday")
         r.expect_error("Missing employee name", ValidationError,
-                       emps.add_employee, "  ", "staff", "01011112222", "x_user", "pass1")
+                       emps.add_employee, "  ", "staff", "01011112222", "x_user", "Pass1234!")
         r.expect_error("Missing contact", ValidationError,
-                       emps.add_employee, "Mona", "staff", "", "mona", "pass1")
+                       emps.add_employee, "Mona", "staff", "", "mona", "Pass1234!")
         r.expect_error("Expected hours = 0", ValidationError,
-                       emps.add_employee, "Mona", "staff", "01011112222", "mona", "pass1", "General", 0)
+                       emps.add_employee, "Mona", "staff", "01011112222", "mona", "Pass1234!", "General", 0)
         r.expect_error("Duplicate username", ValidationError,
-                       emps.add_employee, "Other", "staff", "01099998888", "omar", "pass1")
+                       emps.add_employee, "Other", "staff", "01099998888", "omar", "Pass1234!")
         r.expect_error("Duplicate contact", ValidationError,
-                       emps.add_employee, "Other", "staff", "+20 100 123 4567", "other", "pass1")
+                       emps.add_employee, "Other", "staff", "+20 100 123 4567", "other", "Pass1234!")
         r.expect_error("DB UNIQUE(employee_id, date) constraint enforced", sqlite3.IntegrityError,
                        db.insert_attendance, omar.id, "2026-12-07", "Present", None, None, 0.0, "")
 
         # ------------------------------------------------------------------
         section("5. Permanent deletion & revocation")
-        sara = emps.add_employee("Sara Adel", "staff", "sara@nvl.com", "sara", "sara123", "Design", 7.5)
+        sara = emps.add_employee("Sara Adel", "staff", "sara@nvl.com", "sara", "Sara@123!", "Design", 7.5)
         r.expect_error("Admin cannot delete own account", ValidationError,
                        emps.delete_and_revoke, admin.employee.id, admin.employee.id)
         omar_avatar = omar.avatar_path
@@ -186,7 +186,7 @@ def main() -> int:
         r.check("Login credentials removed", db.get_user_by_username("omar") is None)
         r.check("Avatar file removed from disk", not os.path.exists(omar_avatar))
         r.expect_error("Revoked employee can no longer log in", ValidationError,
-                       auth.login, "omar", "omar123", "engineer")
+                       auth.login, "omar", "Omar@123!", "engineer")
         r.expect_error("Revoked employee cannot punch", ValidationError, att.punch_attendance, omar.id)
 
         # ------------------------------------------------------------------
@@ -214,13 +214,13 @@ def main() -> int:
 
         # ------------------------------------------------------------------
         section("7. Password change")
-        sara_session = auth.login("sara", "sara123", "staff")
+        sara_session = auth.login("sara", "Sara@123!", "staff")
         r.expect_error("Wrong current password rejected", ValidationError,
-                       auth.change_password, sara_session.user.id, "nope", "newpass", "newpass")
+                       auth.change_password, sara_session.user.id, "nope", "NewPass123!", "NewPass123!")
         r.expect_error("Mismatched confirmation rejected", ValidationError,
-                       auth.change_password, sara_session.user.id, "sara123", "newpass", "other")
-        auth.change_password(sara_session.user.id, "sara123", "newpass", "newpass")
-        r.check("Login works with new password", auth.login("sara", "newpass", "staff") is not None)
+                       auth.change_password, sara_session.user.id, "Sara@123!", "NewPass123!", "other")
+        auth.change_password(sara_session.user.id, "Sara@123!", "NewPass123!", "NewPass123!")
+        r.check("Login works with new password", auth.login("sara", "NewPass123!", "staff") is not None)
     finally:
         db.close()
         if os.path.exists(TEST_DB):

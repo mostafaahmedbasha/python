@@ -146,8 +146,8 @@ def validate_password(password: Any, field: str = "Password") -> str:
     if password is None or str(password) == "":
         raise ValidationError(f"{field} is required.")
     text = str(password)
-    if len(text) < 4:
-        raise ValidationError(f"{field} must be at least 4 characters.")
+    if len(text) < 8:
+        raise ValidationError(f"{field} must be at least 8 characters.")
     if len(text) > 128:
         raise ValidationError(f"{field} must be at most 128 characters.")
     if text != text.strip():

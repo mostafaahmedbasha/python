@@ -15,7 +15,9 @@ import csv
 import hashlib
 import hmac
 import os
+import secrets
 import shutil
+import sqlite3
 from datetime import datetime
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -43,13 +45,48 @@ from models import (
 )
 
 
+def require_permission(db: Database, actor_employee_id: Optional[int],
+                      allowed_roles: Tuple[str, ...] = ("admin",)) -> Optional[sqlite3.Row]:
+    """Enforce role permissions in the service layer."""
+    if actor_employee_id is None:
+        return None
+    employee_id = validate_id(actor_employee_id, "Actor employee ID")
+    employee = db.get_employee(employee_id)
+    if employee is None or not employee["is_active"]:
+        raise ValidationError("The acting account is inactive.")
+    account = db.get_user_by_employee(employee_id)
+    if account is None or not account["is_active"]:
+        raise ValidationError("The acting account is inactive.")
+    if account["role"] not in allowed_roles:
+        raise ValidationError("You do not have permission to perform this action.")
+    return employee
+
+
 def hash_password(password: str) -> str:
-    """SHA-256 hex digest of a password (UTF-8)."""
-    return hashlib.sha256(str(password).encode("utf-8")).hexdigest()
+    """Create a salted PBKDF2-SHA256 password hash."""
+    salt = secrets.token_hex(16)
+    iterations = 310_000
+    digest = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"),
+                                 salt.encode("ascii"), iterations)
+    return f"pbkdf2_sha256${iterations}${salt}${digest.hex()}"
 
 
 def _password_matches(password: str, stored_hash: str) -> bool:
-    return hmac.compare_digest(hash_password(password), stored_hash or "")
+    if stored_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _name, iterations, salt, expected = stored_hash.split("$", 3)
+            actual = hashlib.pbkdf2_hmac(
+                "sha256",
+                str(password).encode("utf-8"),
+                salt.encode("ascii"),
+                int(iterations),
+            ).hex()
+            return hmac.compare_digest(actual, expected)
+        except (ValueError, UnicodeEncodeError):
+            return False
+    # Upgrade legacy SHA-256 records after a successful login.
+    legacy = hashlib.sha256(str(password).encode("utf-8")).hexdigest()
+    return hmac.compare_digest(legacy, stored_hash or "")
 
 
 class Session:
@@ -72,7 +109,7 @@ class Session:
 # ===========================================================================
 class AuthService:
     DEFAULT_ADMIN_USERNAME = "admin"
-    DEFAULT_ADMIN_PASSWORD = "1234"
+    DEFAULT_ADMIN_PASSWORD = "Admin@2026!"
 
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -99,8 +136,28 @@ class AuthService:
         if password is None or str(password) == "":
             raise ValidationError("Password is required.")
         row = self.db.get_user_by_username(username)
-        if row is None or not _password_matches(str(password), row["password_hash"]):
+        if row is None:
             raise ValidationError("Invalid username or password.")
+        locked_until = row["locked_until"] if "locked_until" in row.keys() else None
+        if locked_until:
+            try:
+                locked = datetime.strptime(locked_until, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                locked = None
+            if locked and locked > datetime.now():
+                raise ValidationError("This account is temporarily locked. Try again later.")
+        if not _password_matches(str(password), row["password_hash"]):
+            attempts = int(row["failed_attempts"] or 0) + 1
+            lock_until = None
+            if attempts >= 5:
+                lock_until = (datetime.now().replace(second=0, microsecond=0)
+                              .replace(minute=(datetime.now().minute // 15 + 1) * 15 % 60))
+            self.db.record_failed_login(row["id"], attempts,
+                                        lock_until.strftime("%Y-%m-%d %H:%M:%S") if lock_until else None)
+            raise ValidationError("Invalid username or password.")
+        self.db.reset_failed_logins(row["id"])
+        if not str(row["password_hash"]).startswith("pbkdf2_sha256$"):
+            self.db.update_password_hash(row["id"], hash_password(str(password)))
         if not row["is_active"] or row["employee_id"] is None or not row["employee_active"]:
             raise ValidationError("This account has been revoked or deactivated. Contact your administrator.")
         return row
@@ -212,7 +269,9 @@ class EmployeeService:
         department: str = "General",
         expected_hours: float = 8.0,
         avatar_source: Optional[str] = None,
+        acting_employee_id: Optional[int] = None,
     ) -> Employee:
+        require_permission(self.db, acting_employee_id, ("admin",))
         emp = Employee(name=name, role=role, contact=contact,
                        department=department, expected_hours=expected_hours)
         username = validate_username(username)
@@ -229,6 +288,9 @@ class EmployeeService:
         emp.username = username
         if avatar_source:
             emp.avatar_path = self.set_avatar(emp.id, avatar_source)
+        self.db.add_audit(acting_employee_id, "create", "employee", emp.id,
+                          f"name={emp.name}; role={emp.role}; username={username}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         return emp
 
     def update_employee(
@@ -239,7 +301,9 @@ class EmployeeService:
         contact: str,
         department: str,
         expected_hours: float,
+        acting_employee_id: Optional[int] = None,
     ) -> Employee:
+        require_permission(self.db, acting_employee_id, ("admin",))
         current = self.get_employee(employee_id)
         updated = Employee(id=current.id, name=name, role=role, contact=contact,
                            department=department, expected_hours=expected_hours,
@@ -251,6 +315,9 @@ class EmployeeService:
             raise ValidationError("Cannot change the role of the last administrator.")
         self.db.update_employee(updated.id, updated.name, updated.role, updated.contact,
                                 updated.department, updated.expected_hours)
+        self.db.add_audit(acting_employee_id, "update", "employee", updated.id,
+                          f"name={updated.name}; role={updated.role}; department={updated.department}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         return updated
 
     def set_avatar(self, employee_id: int, source_path: str) -> str:
@@ -273,6 +340,7 @@ class EmployeeService:
 
     def delete_and_revoke(self, employee_id: int, acting_employee_id: Optional[int] = None) -> Dict[str, object]:
         """Permanently delete an employee, their attendance, login access and avatar files."""
+        require_permission(self.db, acting_employee_id, ("admin",))
         emp = self.get_employee(employee_id)
         if acting_employee_id is not None and int(acting_employee_id) == emp.id:
             raise ValidationError("You cannot delete your own account while logged in.")
@@ -296,6 +364,45 @@ class EmployeeService:
             "files_removed": removed,
             "file_errors": failed,
         }
+
+    def set_employee_active(self, employee_id: int, is_active: bool,
+                            acting_employee_id: Optional[int] = None) -> None:
+        require_permission(self.db, acting_employee_id, ("admin",))
+        emp = self.get_employee(employee_id)
+        if not is_active and emp.role == "admin" and self.db.count_active_admins() <= 1:
+            raise ValidationError("Cannot deactivate the last administrator.")
+        account = self.db.get_user_by_employee(emp.id)
+        if account is None:
+            raise ValidationError("This employee has no login account.")
+        self.db.set_employee_active(emp.id, is_active)
+        self.db.set_user_active(account["id"], is_active)
+        self.db.add_audit(acting_employee_id, "deactivate" if not is_active else "activate",
+                          "employee", emp.id, f"username={account['username']}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+    def change_username(self, employee_id: int, username: str,
+                        acting_employee_id: Optional[int] = None) -> str:
+        require_permission(self.db, acting_employee_id, ("admin",))
+        username = validate_username(username)
+        account = self.db.get_user_by_employee(validate_id(employee_id, "Employee ID"))
+        if account is None:
+            raise ValidationError("This employee has no login account.")
+        clash = self.db.get_user_by_username(username)
+        if clash is not None and clash["id"] != account["id"]:
+            raise ValidationError(f"Username '{username}' is already taken.")
+        self.db.update_username(account["id"], username)
+        self.db.add_audit(acting_employee_id, "update_username", "employee", employee_id,
+                          f"username={username}", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return username
+
+    def leave_balance(self, employee_id: int, year: Optional[int] = None) -> Dict[str, int]:
+        if year is None:
+            year = datetime.now().year
+        year = int(year)
+        row = self.db.get_leave_balance(employee_id, year)
+        used = self.db.count_leave_days(employee_id, year)
+        return {"annual": int(row["annual_days"]), "used": used,
+                "remaining": max(0, int(row["annual_days"]) - used)}
 
 
 # ===========================================================================
@@ -346,7 +453,8 @@ class AttendanceService:
     # -- manual marking ----------------------------------------------------
     def mark_attendance(self, employee_id: int, date: str, status: str,
                         check_in: Optional[str] = None, check_out: Optional[str] = None,
-                        notes: str = "") -> AttendanceRecord:
+                        notes: str = "", acting_employee_id: Optional[int] = None) -> AttendanceRecord:
+        require_permission(self.db, acting_employee_id, ("admin", "manager", "deputy_manager"))
         emp = self._require_employee(employee_id)
         date = validate_date(date)
         status = validate_status(status)
@@ -359,10 +467,16 @@ class AttendanceService:
                                   date=date, status=status, check_in=check_in,
                                   check_out=check_out, notes=notes,
                                   worked_hours=0.0 if check_in else emp["expected_hours"])
-        return self._persist(record, None)
+        record = self._persist(record, None)
+        self.db.add_audit(acting_employee_id, "create", "attendance", record.id,
+                          f"employee_id={employee_id}; date={date}; status={status}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return record
 
     def update_attendance(self, record_id: int, status: str, check_in: Optional[str] = None,
-                          check_out: Optional[str] = None, notes: str = "") -> AttendanceRecord:
+                          check_out: Optional[str] = None, notes: str = "",
+                          acting_employee_id: Optional[int] = None) -> AttendanceRecord:
+        require_permission(self.db, acting_employee_id, ("admin", "manager", "deputy_manager"))
         current = self._require_record(record_id)
         status = validate_status(status)
         self._check_not_future(current.date, status)
@@ -373,26 +487,73 @@ class AttendanceService:
                                   role=current.role, date=current.date, status=status,
                                   check_in=check_in, check_out=check_out, notes=notes,
                                   worked_hours=0.0 if check_in else emp["expected_hours"])
-        return self._persist(record, current.id)
+        record = self._persist(record, current.id)
+        self.db.add_audit(acting_employee_id, "update", "attendance", record.id,
+                          f"status={status}; check_in={check_in or ''}; check_out={check_out or ''}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return record
 
     def save_day(self, employee_id: int, date: str, status: str, check_in: Optional[str] = None,
-                 check_out: Optional[str] = None, notes: str = "") -> AttendanceRecord:
+                 check_out: Optional[str] = None, notes: str = "",
+                 acting_employee_id: Optional[int] = None) -> AttendanceRecord:
         """Insert or update one employee's record for a day (used by the calendar)."""
+        require_permission(self.db, acting_employee_id, ("admin", "manager", "deputy_manager"))
         self._require_employee(employee_id)
         existing = self.db.get_attendance(validate_id(employee_id, "Employee ID"), validate_date(date))
         if existing is None:
-            return self.mark_attendance(employee_id, date, status, check_in, check_out, notes)
-        return self.update_attendance(existing["id"], status, check_in, check_out, notes)
+            return self.mark_attendance(employee_id, date, status, check_in, check_out, notes, acting_employee_id)
+        return self.update_attendance(existing["id"], status, check_in, check_out, notes, acting_employee_id)
 
-    def delete_attendance(self, record_id: int) -> None:
+    def delete_attendance(self, record_id: int, acting_employee_id: Optional[int] = None) -> None:
+        require_permission(self.db, acting_employee_id, ("admin", "manager", "deputy_manager"))
         record = self._require_record(record_id)
         self.db.delete_attendance(record.id)
+        self.db.add_audit(acting_employee_id, "delete", "attendance", record.id,
+                          f"employee_id={record.employee_id}; date={record.date}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+    def leave_balance(self, employee_id: int, year: Optional[int] = None) -> Dict[str, int]:
+        employee_id = validate_id(employee_id, "Employee ID")
+        self._require_employee(employee_id)
+        if year is None:
+            year = datetime.now().year
+        year = int(year)
+        row = self.db.get_leave_balance(employee_id, year)
+        used = self.db.count_leave_days(employee_id, year)
+        return {"annual": int(row["annual_days"]), "used": used,
+                "remaining": max(0, int(row["annual_days"]) - used)}
+
+    def assign_shift(self, employee_id: int, name: str, start_time: str, end_time: str,
+                     expected_hours: Optional[float] = None,
+                     acting_employee_id: Optional[int] = None) -> Dict[str, object]:
+        require_permission(self.db, acting_employee_id, ("admin", "manager"))
+        employee_id = validate_id(employee_id, "Employee ID")
+        self._require_employee(employee_id)
+        name = require_text(name, "Shift name", 60)
+        start_time = validate_time(start_time, "Shift start")
+        end_time = validate_time(end_time, "Shift end")
+        if start_time is None or end_time is None:
+            raise ValidationError("Both shift start and end are required.")
+        start_seconds, end_seconds = time_to_seconds(start_time), time_to_seconds(end_time)
+        if end_seconds <= start_seconds:
+            raise ValidationError("Shift end must be after shift start.")
+        if expected_hours is None:
+            expected_hours = round((end_seconds - start_seconds) / 3600.0, 2)
+        shift_id = self.db.assign_shift(employee_id, name, start_time, end_time, float(expected_hours))
+        self.db.add_audit(acting_employee_id, "assign_shift", "shift", shift_id,
+                          f"employee_id={employee_id}; name={name}; start={start_time}; end={end_time}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return {"id": shift_id, "name": name, "start_time": start_time,
+                "end_time": end_time, "expected_hours": float(expected_hours)}
 
     def submit_leave(self, employee_id: int, date: str, notes: str = "") -> AttendanceRecord:
         emp = self._require_employee(employee_id)
         date = validate_date(date)
         notes = (notes or "").strip() or "Leave request"
+        balance = self.leave_balance(employee_id, int(date[:4]))
         existing = self.db.get_attendance(emp["id"], date)
+        if existing is None and balance["remaining"] <= 0:
+            raise ValidationError("No annual leave days remain for this year.")
         if existing is not None:
             if existing["check_in"]:
                 raise ValidationError(f"You already punched in on {date}; leave cannot replace a worked day.")
@@ -416,6 +577,9 @@ class AttendanceService:
             if current.check_in and current.check_out or (current.status == "Present"
                                                           and not current.check_in
                                                           and current.worked_hours > 0):
+                self.db.add_audit(employee_id, "punch_complete", "attendance", current.id,
+                                  f"date={today}; time={stamp}",
+                                  datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                 return {"action": "already_complete", "time": stamp, "date": today,
                         "worked_hours": current.worked_hours, "worked_hhmm": current.worked_hhmm,
                         "record": current}
@@ -424,6 +588,9 @@ class AttendanceService:
                 record = AttendanceRecord(status="Present", check_in=current.check_in,
                                           check_out=stamp, notes=current.notes, **base)
                 self._persist(record, current.id)
+                self.db.add_audit(employee_id, "check_out", "attendance", record.id,
+                                  f"date={today}; time={stamp}",
+                                  datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
                 return {"action": "check_out", "time": stamp, "date": today,
                         "worked_hours": worked, "worked_hhmm": hours_to_hhmm(worked), "record": record}
             # Existing Absent / Leave / empty Present record: the punch turns it into a shift.
@@ -432,6 +599,9 @@ class AttendanceService:
         else:
             record = AttendanceRecord(status="Present", check_in=stamp, **base)
             self._persist(record, None)
+        self.db.add_audit(employee_id, "check_in", "attendance", record.id,
+                          f"date={today}; time={stamp}",
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
         return {"action": "check_in", "time": stamp, "date": today,
                 "worked_hours": 0.0, "worked_hhmm": "00:00", "record": record}
 
@@ -454,10 +624,20 @@ class AttendanceService:
             elif record.status == "Leave":
                 state = "leave"
         expected = float(emp["expected_hours"])
+        overtime = max(0.0, worked - expected) if state == "complete" else 0.0
+        late_minutes = 0
+        shifts = self.db.list_shifts(emp["id"])
+        if record is not None and record.check_in and shifts:
+            shift = shifts[0]
+            scheduled = time_to_seconds(shift["start_time"])
+            actual = time_to_seconds(record.check_in)
+            late_minutes = max(0, (actual - scheduled) // 60)
         return {"record": record, "state": state, "worked_hours": worked,
                 "worked_hhmm": hours_to_hhmm(worked), "expected_hours": expected,
                 "expected_hhmm": hours_to_hhmm(expected),
-                "progress": min(1.0, worked / expected) if expected else 0.0}
+                "progress": min(1.0, worked / expected) if expected else 0.0,
+                "overtime_hours": overtime, "overtime_hhmm": hours_to_hhmm(overtime),
+                "late_minutes": late_minutes}
 
     def last_activity(self, employee_id: int) -> Optional[Dict[str, str]]:
         self._require_employee(employee_id)
@@ -528,6 +708,18 @@ class AttendanceService:
         counts = self.db.daily_status_counts(validate_date(date) if date else self.today())
         return {s: counts.get(s, 0) for s in STATUSES}
 
+    def list_audit(self, limit: int = 500, acting_employee_id: Optional[int] = None) -> List[Dict[str, object]]:
+        require_permission(self.db, acting_employee_id, ("admin",))
+        return [dict(row) for row in self.db.list_audit(limit)]
+
+    def backup_database(self, destination: str, acting_employee_id: Optional[int] = None) -> str:
+        require_permission(self.db, acting_employee_id, ("admin",))
+        destination = require_text(destination, "Backup path", 1000)
+        saved = self.db.backup(destination)
+        self.db.add_audit(acting_employee_id, "backup", "database", None, saved,
+                          datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+        return saved
+
     def export_attendance_csv(self, path: str, date: Optional[str] = None,
                               employee_id: Optional[int] = None, status: Optional[str] = None) -> int:
         """Write a filtered (or full) attendance report to CSV. Returns data-row count."""
@@ -555,4 +747,34 @@ class AttendanceService:
                 writer.writerow([r.id, r.employee_id, r.employee_name, r.role, r.date, r.status,
                                  r.check_in or "", r.check_out or "", f"{r.worked_hours:.2f}",
                                  r.worked_hhmm, r.notes])
+        return len(records)
+
+    def export_attendance_pdf(self, path: str, date: Optional[str] = None,
+                              employee_id: Optional[int] = None,
+                              status: Optional[str] = None) -> int:
+        path = require_text(path, "File path", 1000)
+        if not path.lower().endswith(".pdf"):
+            raise ValidationError("Export file must have a .pdf extension.")
+        try:
+            from reportlab.lib.pagesizes import A4
+            from reportlab.pdfgen import canvas
+        except ImportError:
+            raise ValidationError("PDF export requires the optional 'reportlab' package.") from None
+        records = self.list_records(date, employee_id, status)
+        pdf = canvas.Canvas(path, pagesize=A4)
+        width, height = A4
+        pdf.setTitle("Attendance Report")
+        pdf.drawString(40, height - 40, "Attendance Report")
+        pdf.drawString(40, height - 60, f"Generated: {self.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        y = height - 90
+        for record in records:
+            line = (f"{record.date} | {record.employee_name} | {record.status} | "
+                    f"{record.check_in or '-'}-{record.check_out or '-'} | "
+                    f"{record.worked_hhmm}")
+            pdf.drawString(40, y, line[:110])
+            y -= 18
+            if y < 40:
+                pdf.showPage()
+                y = height - 40
+        pdf.save()
         return len(records)
